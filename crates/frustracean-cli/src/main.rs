@@ -171,8 +171,12 @@ struct TraceArgs {
     /// Path to frustracean_hook.dll. Defaults to one beside this executable.
     #[arg(long)]
     payload: Option<PathBuf>,
-    /// Kill the sample after this many seconds.
-    #[arg(long, default_value_t = 60)]
+    /// Kill the sample after this many seconds (at most 4294967).
+    #[arg(
+        long,
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=inject::MAX_TIMEOUT_SECS)
+    )]
     timeout: u64,
     /// Correlate captured buffers immediately after tracing and print the report.
     #[arg(long)]
@@ -1330,6 +1334,26 @@ mod tests {
         assert!(t.replay);
         assert!(t.sandboxed);
         assert_eq!(t.sample_args, vec!["--flag"]);
+    }
+
+    #[test]
+    fn trace_cli_refuses_a_timeout_the_wait_cannot_honour() {
+        let parse = |secs: &str| {
+            Cli::try_parse_from([
+                "frustracean",
+                "trace",
+                "--sample",
+                "sample.exe",
+                "--sandboxed",
+                "--timeout",
+                secs,
+            ])
+        };
+        let Command::Trace(t) = parse("4294967").unwrap().command else {
+            panic!("expected Trace subcommand");
+        };
+        assert_eq!(t.timeout, inject::MAX_TIMEOUT_SECS);
+        assert!(parse("4294968").is_err());
     }
 
     #[test]

@@ -54,6 +54,20 @@ pub const ENV_OUT: &str = "FRUSTRACEAN_OUT";
 #[cfg(windows)]
 const ATTACH_TIMEOUT_MS: u32 = 30_000;
 
+/// The longest `--timeout` the wait can honour. `WaitForSingleObject` takes a
+/// u32 of milliseconds and reads `u32::MAX` as INFINITE, so a larger request
+/// has to be refused rather than saturated into a wait that never ends.
+pub const MAX_TIMEOUT_SECS: u64 = (u32::MAX as u64 - 1) / 1000;
+
+/// `--timeout` in milliseconds, or `None` when the wait cannot represent it.
+#[cfg(any(windows, test))]
+fn timeout_ms(timeout_secs: u64) -> Option<u32> {
+    if timeout_secs > MAX_TIMEOUT_SECS {
+        return None;
+    }
+    u32::try_from(timeout_secs * 1000).ok()
+}
+
 /// Quote one argument for a Windows command line.
 ///
 /// Windows has no argv; it hands the child a single string and the C runtime
@@ -434,6 +448,13 @@ pub fn run(
     sample_args: &[String],
     timeout_secs: u64,
 ) -> i32 {
+    let Some(timeout_ms) = timeout_ms(timeout_secs) else {
+        o.error(format!(
+            "--timeout must be at most {MAX_TIMEOUT_SECS} seconds"
+        ));
+        return exit::USAGE;
+    };
+
     if plan.image.bits != 64 {
         o.error(format!(
             "the payload is 64-bit but the plan targets a {}-bit image; bitness must match",
@@ -595,7 +616,6 @@ pub fn run(
 
     // 3. Let it run, bounded.
     child.resume();
-    let timeout_ms = u32::try_from(timeout_secs.saturating_mul(1000)).unwrap_or(u32::MAX);
     if child.wait(timeout_ms) {
         o.field("Sample exit code", child.exit_code());
     } else {
@@ -679,8 +699,24 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_command_line, quote_argument};
+    use super::{build_command_line, quote_argument, timeout_ms, MAX_TIMEOUT_SECS};
     use std::path::Path;
+
+    #[test]
+    fn a_timeout_converts_to_milliseconds() {
+        assert_eq!(timeout_ms(0), Some(0));
+        assert_eq!(timeout_ms(60), Some(60_000));
+        assert_eq!(timeout_ms(MAX_TIMEOUT_SECS), Some(4_294_967_000));
+    }
+
+    #[test]
+    fn a_timeout_the_wait_cannot_represent_is_refused_not_made_infinite() {
+        // u32::MAX milliseconds is INFINITE to WaitForSingleObject. Saturating
+        // to it would turn a finite request into a wait that never ends.
+        assert_eq!(MAX_TIMEOUT_SECS, 4_294_967);
+        assert_eq!(timeout_ms(MAX_TIMEOUT_SECS + 1), None);
+        assert_eq!(timeout_ms(u64::MAX), None);
+    }
 
     #[test]
     fn a_plain_argument_is_not_quoted_at_all() {
