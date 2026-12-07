@@ -131,27 +131,36 @@ mod attach {
         unsafe { GetModuleHandleW(std::ptr::null()) as u64 }
     }
 
-    /// Everything the payload does on attach.
+    /// Everything the payload does on attach. Returns true only when at least
+    /// one hook is live.
     ///
     /// This runs directly on the loader's thread rather than on a worker.
     /// The launcher waits for `LoadLibraryW` to return before resuming the
     /// sample, so doing the work here is what guarantees the hooks are in place
     /// before the sample's first instruction - a worker thread would race it.
-    pub fn run() {
-        let Ok(plan_path) = std::env::var(ENV_PLAN) else {
-            return;
+    /// A false return becomes `DllMain` returning FALSE, which makes that
+    /// `LoadLibraryW` return NULL, and the launcher refuses to resume.
+    pub fn run() -> bool {
+        let (Some(plan_path), Some(out_dir)) =
+            (std::env::var_os(ENV_PLAN), std::env::var_os(ENV_OUT))
+        else {
+            return false;
         };
-        let out_dir = PathBuf::from(std::env::var(ENV_OUT).unwrap_or_else(|_| ".".to_string()));
+        let plan_path = PathBuf::from(plan_path);
+        let out_dir = PathBuf::from(out_dir);
 
         let Ok(mut sink) = Sink::create(out_dir.join("trace.jsonl")) else {
-            return;
+            return false;
         };
 
         let text = match std::fs::read_to_string(&plan_path) {
             Ok(t) => t,
             Err(e) => {
-                sink.note(NoteLevel::Error, format!("could not read {plan_path}: {e}"));
-                return;
+                sink.note(
+                    NoteLevel::Error,
+                    format!("could not read {}: {e}", plan_path.display()),
+                );
+                return false;
             }
         };
         let plan = match HijackPlan::from_json(&text) {
@@ -159,9 +168,9 @@ mod attach {
             Err(e) => {
                 sink.note(
                     NoteLevel::Error,
-                    format!("could not parse {plan_path}: {e}"),
+                    format!("could not parse {}: {e}", plan_path.display()),
                 );
-                return;
+                return false;
             }
         };
 
@@ -186,8 +195,12 @@ mod attach {
             }
         };
 
-        if let Err(e) = detour::install_plan(&plan, base, &mut sink, store) {
-            sink.note(NoteLevel::Error, e);
+        match detour::install_plan(&plan, base, &mut sink, store) {
+            Ok(count) => count > 0,
+            Err(e) => {
+                sink.note(NoteLevel::Error, e);
+                false
+            }
         }
     }
 
@@ -207,14 +220,28 @@ pub extern "system" fn DllMain(
     const DLL_PROCESS_DETACH: u32 = 0;
     const DLL_PROCESS_ATTACH: u32 = 1;
     match reason {
-        DLL_PROCESS_ATTACH => {
-            // A panic must never unwind into the sample's loader.
-            let _ = std::panic::catch_unwind(attach::run);
-        }
+        // A panic must never unwind into the sample's loader; a caught one
+        // counts as a failed attach.
+        DLL_PROCESS_ATTACH => i32::from(std::panic::catch_unwind(attach::run).unwrap_or(false)),
         DLL_PROCESS_DETACH => {
             let _ = std::panic::catch_unwind(attach::detach);
+            1
         }
-        _ => {}
+        _ => 1,
     }
-    1
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn attach_refuses_without_the_launcher_environment() {
+        // With the variables set this would install hooks into the test
+        // process, so the check only means something when they are absent.
+        if std::env::var_os("FRUSTRACEAN_PLAN").is_some()
+            || std::env::var_os("FRUSTRACEAN_OUT").is_some()
+        {
+            return;
+        }
+        assert!(!super::attach::run());
+    }
 }

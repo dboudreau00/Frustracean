@@ -39,5 +39,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
 ] }
 
+# Tests only: `CreateFileMappingW` needs Win32_Security, used to build code
+# that is readable but cannot be made writable. Not part of the payload build.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security"] }
+
 [lints]
 workspace = true

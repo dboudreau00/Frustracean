@@ -1018,6 +1018,20 @@ mod win64 {
         Ok(())
     }
 
+    /// A prologue patch that has been built but not yet written.
+    struct PendingPatch {
+        address: u64,
+        bytes: Vec<u8>,
+        slot: usize,
+        trampoline: u64,
+    }
+
+    /// Install every verified hook and return how many are live.
+    ///
+    /// An `Err` means no prologue was modified. The caller relies on that: it
+    /// fails the load, and when `DllMain` returns FALSE the loader unmaps this
+    /// DLL, dispatcher included, so a prologue left jumping to a stub would land
+    /// in unmapped memory.
     pub fn install_verified(
         verified: Vec<(PlannedHook, Vec<u8>, Option<HijackTarget>)>,
         sink: &mut Sink,
@@ -1030,7 +1044,7 @@ mod win64 {
         DETACHED.store(false, Ordering::Release);
 
         let mut slabs: Vec<ExecSlab> = Vec::new();
-        let mut patches: Vec<(u64, Vec<u8>, usize, u64)> = Vec::new();
+        let mut patches: Vec<PendingPatch> = Vec::new();
         let mut installed_hooks: Vec<InstalledHook> = Vec::new();
         let mut patched_ranges: Vec<(u64, u64)> = Vec::new();
         let dispatch_va = frustracean_detour_dispatch as *const () as usize as u64;
@@ -1131,7 +1145,12 @@ mod win64 {
             };
             let dump_names: BTreeSet<String> = capture.dump.iter().cloned().collect();
 
-            patches.push((hook.address, patch_bytes, slot_idx, tramp_va));
+            patches.push(PendingPatch {
+                address: hook.address,
+                bytes: patch_bytes,
+                slot: slot_idx,
+                trampoline: tramp_va,
+            });
             patched_ranges.push((h_start, h_end));
             installed_hooks.push(InstalledHook {
                 target_id: hook.target_id,
@@ -1145,21 +1164,22 @@ mod win64 {
             });
         }
 
+        // Nothing is written yet and the sink is still the caller's, so the
+        // reason lands in the trace. Letting the sample run now would execute
+        // it with no instrumentation at all.
+        if installed_hooks.is_empty() {
+            return Err("none of the plan's targets could be hooked".to_string());
+        }
+
         // Flip every executable slab RW -> RX before publishing runtime or patching code.
         for slab in &mut slabs {
             slab.seal()?;
         }
 
         // Populate lock-free trampolines & runtime state BEFORE modifying any target prologue.
-        for &(_, _, slot_idx, tramp_va) in &patches {
-            TRAMPOLINES[slot_idx].store(tramp_va, Ordering::Release);
+        for p in &patches {
+            TRAMPOLINES[p.slot].store(p.trampoline, Ordering::Release);
         }
-
-        let installed_count = installed_hooks.len();
-        sink.note(
-            NoteLevel::Info,
-            format!("{installed_count} hook(s) installed"),
-        );
 
         let moved_sink = std::mem::replace(sink, Sink::discard());
 
@@ -1174,21 +1194,45 @@ mod win64 {
             });
         }
 
-        // Actually write the 5-byte `jmp` + `int3` patches into the process's prologues.
-        for (addr, patch, _, _) in &patches {
-            if let Err(e) = write_code_patch(*addr, patch) {
-                if let Ok(mut rt_guard) = RUNTIME.lock() {
-                    if let Some(rt) = rt_guard.as_mut() {
-                        if let Some(s) = rt.sink.as_mut() {
-                            s.note(NoteLevel::Error, e);
-                        }
-                    }
+        let note = |level: NoteLevel, message: String| {
+            if let Ok(mut guard) = RUNTIME.lock() {
+                if let Some(s) = guard.as_mut().and_then(|rt| rt.sink.as_mut()) {
+                    s.note(level, message);
                 }
-                return Err(format!("failed writing hook patch at {addr:#x}"));
+            }
+        };
+
+        // Write the 5-byte `jmp` + `int3` patches. A failed write changes no
+        // bytes (the copy only follows a successful VirtualProtect), so that
+        // target is skipped like one that failed verification.
+        let mut live = 0usize;
+        for p in &patches {
+            match write_code_patch(p.address, &p.bytes) {
+                Ok(()) => live += 1,
+                Err(e) => {
+                    TRAMPOLINES[p.slot].store(0, Ordering::Release);
+                    note(NoteLevel::Warning, format!("{e}; skipping this target"));
+                }
             }
         }
 
-        Ok(installed_count)
+        if live == 0 {
+            // No prologue points at a stub, so handing the sink back and
+            // dropping the runtime leaves the process as it was. The slabs are
+            // leaked rather than freed, as on detach.
+            if let Ok(mut guard) = RUNTIME.lock() {
+                if let Some(mut rt) = guard.take() {
+                    if let Some(s) = rt.sink.take() {
+                        *sink = s;
+                    }
+                    std::mem::forget(std::mem::take(&mut rt.slabs));
+                }
+            }
+            return Err("no hook could be written into the sample's code".to_string());
+        }
+
+        note(NoteLevel::Info, format!("{live} hook(s) installed"));
+        Ok(live)
     }
 
     pub fn install_bare(hooks: &[PlannedHook]) -> Result<usize, String> {
@@ -1943,6 +1987,219 @@ mod tests {
                     (Phase::Return, 1),
                 ]
             );
+        }
+
+        /// Code in a read-only view of a pagefile-backed section: readable, so
+        /// it passes verification, but `VirtualProtect` cannot make it
+        /// writable, so the patch write for it fails.
+        struct ReadOnlyCode {
+            section: windows_sys::Win32::Foundation::HANDLE,
+            rw: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+            ro: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+        }
+
+        impl ReadOnlyCode {
+            fn new(code: &[u8]) -> Self {
+                use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+                use windows_sys::Win32::System::Memory::{
+                    CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+                    PAGE_READWRITE,
+                };
+                // SAFETY: an anonymous pagefile-backed section of one page; no
+                // name and default security, so every pointer argument is null.
+                let section = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null(),
+                        PAGE_READWRITE,
+                        0,
+                        0x1000,
+                        std::ptr::null(),
+                    )
+                };
+                assert!(!section.is_null(), "CreateFileMappingW failed");
+                // SAFETY: `section` is the live handle created above.
+                let rw = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x1000) };
+                assert!(!rw.Value.is_null(), "MapViewOfFile(write) failed");
+                assert!(code.len() <= 0x1000);
+                // SAFETY: `rw` is a writable view of exactly one page and
+                // `code` fits in it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), rw.Value.cast::<u8>(), code.len());
+                }
+                // SAFETY: a second, read-only view of the same live section.
+                let ro = unsafe { MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0x1000) };
+                assert!(!ro.Value.is_null(), "MapViewOfFile(read) failed");
+                ReadOnlyCode { section, rw, ro }
+            }
+
+            fn address(&self) -> u64 {
+                self.ro.Value as u64
+            }
+        }
+
+        impl Drop for ReadOnlyCode {
+            fn drop(&mut self) {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+                // SAFETY: both views and the section were created in `new`
+                // and are released exactly once, here.
+                unsafe {
+                    UnmapViewOfFile(self.ro);
+                    UnmapViewOfFile(self.rw);
+                    CloseHandle(self.section);
+                }
+            }
+        }
+
+        /// `mov [rsp+8], rbx; ret`, padded: a 5-byte prologue that relocates.
+        const UNWRITABLE_PROLOGUE: [u8; 8] = [0x48, 0x89, 0x5c, 0x24, 0x08, 0xc3, 0xcc, 0xcc];
+
+        /// Its own copy of the in-place XOR. Each live test hooks a function no
+        /// other test hooks: `finish_session` leaves a prologue patched, so a
+        /// second install on the same function would chain through the first
+        /// test's stub and slot.
+        #[inline(never)]
+        unsafe extern "C" fn target_xor_beside_unwritable(
+            key_ptr: *const u8,
+            key_len: usize,
+            buf_ptr: *mut u8,
+            buf_len: usize,
+        ) -> usize {
+            // SAFETY: the caller guarantees both slices are valid for the call.
+            let (key, buf) = unsafe {
+                (
+                    std::slice::from_raw_parts(key_ptr, key_len),
+                    std::slice::from_raw_parts_mut(buf_ptr, buf_len),
+                )
+            };
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b ^= key[i % key.len()];
+            }
+            std::hint::black_box(buf.len())
+        }
+
+        fn xor_target(base: u64, fn_va: u64) -> HijackTarget {
+            live_target(
+                "test.xor",
+                base,
+                fn_va,
+                vec![
+                    reg_arg("key", ArgKind::Slice, "rcx", Some("rdx")),
+                    reg_arg("data", ArgKind::SliceMut, "r8", Some("r9")),
+                ],
+                CaptureSpec {
+                    when: When::Both,
+                    dump: vec!["data".into()],
+                    expect: Expect::EntropyDrop,
+                    compare: None,
+                    max_bytes: 1 << 20,
+                },
+            )
+        }
+
+        #[test]
+        fn live_win64_a_plan_with_nothing_hookable_is_refused_before_any_patch() {
+            let _lock = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = TempCaptureDir::new("nothing-hookable");
+            let base = exe_module_base();
+            let fn_va = target_inplace_xor as *const () as usize as u64;
+            let before = crate::probe::read_exact(fn_va, 16).unwrap();
+
+            let mut t = xor_target(base, fn_va);
+            t.original_bytes = "cc".repeat(t.patch_len);
+            let mut p = super::plan(vec![t]);
+            p.image.preferred_base = base;
+            let mut sink = Sink::create(dir.trace_path()).unwrap();
+            let store = BlobStore::new(dir.blobs_dir()).unwrap();
+            let _guard = HookCleanup;
+
+            let err = install_plan(&p, base, &mut sink, Some(store)).unwrap_err();
+            assert!(err.contains("could be hooked"), "{err}");
+            assert_eq!(crate::probe::read_exact(fn_va, 16).unwrap(), before);
+
+            // The caller still holds the real sink, so its error reaches the trace.
+            sink.note(NoteLevel::Error, err);
+            let text = std::fs::read_to_string(dir.trace_path()).unwrap();
+            assert!(text.contains("does not match"), "{text}");
+            assert!(text.contains("could be hooked"), "{text}");
+        }
+
+        #[test]
+        fn live_win64_an_unwritable_target_is_skipped_and_the_rest_still_capture() {
+            let _lock = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = TempCaptureDir::new("unwritable-skipped");
+            let base = exe_module_base();
+            let code = ReadOnlyCode::new(&UNWRITABLE_PROLOGUE);
+            let unwritable = live_target(
+                "test.readonly",
+                base,
+                code.address(),
+                Vec::new(),
+                CaptureSpec::default(),
+            );
+
+            let xor_va = target_xor_beside_unwritable as *const () as usize as u64;
+            let (count, _guard) = install_live(vec![unwritable, xor_target(base, xor_va)], &dir);
+            assert_eq!(count, 1);
+
+            let key = b"K0Y7-SECRET-KEY!";
+            let plaintext = b"still captured after a skipped target\n".repeat(4);
+            let mut work: Vec<u8> = plaintext
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ key[i % key.len()])
+                .collect();
+            // SAFETY: the hooked target decrypts `work` in place and returns.
+            unsafe {
+                std::hint::black_box(target_xor_beside_unwritable(
+                    key.as_ptr(),
+                    key.len(),
+                    work.as_mut_ptr(),
+                    work.len(),
+                ));
+            }
+            assert_eq!(work, plaintext);
+            super::super::finish_session();
+
+            let text = std::fs::read_to_string(dir.trace_path()).unwrap();
+            assert!(text.contains("skipping this target"), "{text}");
+            let events = read_trace_events(&dir.trace_path());
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert!(events.iter().all(|e| e.target_id == "test.xor"));
+        }
+
+        #[test]
+        fn live_win64_when_no_patch_can_be_written_the_install_fails_and_returns_the_sink() {
+            let _lock = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = TempCaptureDir::new("nothing-written");
+            let base = exe_module_base();
+            let code = ReadOnlyCode::new(&UNWRITABLE_PROLOGUE);
+            let unwritable = live_target(
+                "test.readonly",
+                base,
+                code.address(),
+                Vec::new(),
+                CaptureSpec::default(),
+            );
+            let mut p = super::plan(vec![unwritable]);
+            p.image.preferred_base = base;
+            let mut sink = Sink::create(dir.trace_path()).unwrap();
+            let store = BlobStore::new(dir.blobs_dir()).unwrap();
+            let _guard = HookCleanup;
+
+            let err = install_plan(&p, base, &mut sink, Some(store)).unwrap_err();
+            assert!(err.contains("no hook could be written"), "{err}");
+            assert_eq!(
+                crate::probe::read_exact(code.address(), UNWRITABLE_PROLOGUE.len()).unwrap(),
+                UNWRITABLE_PROLOGUE
+            );
+
+            // A note written now reaches the file only if the sink came back.
+            sink.note(NoteLevel::Error, err);
+            let text = std::fs::read_to_string(dir.trace_path()).unwrap();
+            assert!(text.contains("skipping this target"), "{text}");
+            assert!(text.contains("no hook could be written"), "{text}");
         }
     }
 }
