@@ -463,6 +463,21 @@ pub fn run(
         .canonicalize()
         .unwrap_or_else(|_| payload_path.clone());
 
+    // A trace left in this directory by an earlier run must never be read as
+    // this run's: the checks below decide whether the sample may execute.
+    let trace_path = out_abs.join("trace.jsonl");
+    match std::fs::remove_file(&trace_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            o.error(format!(
+                "{}: {e}; remove it or choose another --out",
+                trace_path.display()
+            ));
+            return exit::FAILED;
+        }
+    }
+
     struct EnvGuard {
         prev_plan: Option<std::ffi::OsString>,
         prev_out: Option<std::ffi::OsString>,
@@ -557,10 +572,20 @@ pub fn run(
             return exit::FAILED;
         }
     };
-    let trace_path = out_abs.join("trace.jsonl");
-    if remote_exit == 0 && !trace_path.is_file() {
+    // LoadLibraryW returns NULL both when the DLL cannot be loaded and when the
+    // payload's DllMain refuses to attach, which it does unless at least one
+    // hook is live. Either way the sample must not run uninstrumented. The exit
+    // code carries only the low 32 bits of the module handle, so a payload
+    // based exactly on a 4 GiB boundary also reads as 0 and is refused.
+    if remote_exit == 0 {
+        if let Some((_, errors)) = read_trace(&trace_path) {
+            for msg in &errors {
+                o.error(msg);
+            }
+        }
         o.error(format!(
-            "remote LoadLibraryW failed to load {} (exit code 0); check DLL bitness and dependencies",
+            "the payload at {} did not attach (LoadLibraryW returned NULL); \
+             the sample was not resumed",
             payload_abs.display()
         ));
         child.terminate();
@@ -588,20 +613,7 @@ pub fn run(
         return exit::FAILED;
     }
 
-    if let Ok(trace_text) = std::fs::read_to_string(&trace_path) {
-        let (records, _) = frustracean_core::trace::parse_lines(&trace_text);
-        let mut events = 0usize;
-        let mut error_notes = Vec::new();
-        for rec in &records {
-            match rec {
-                frustracean_core::trace::Record::Event(_) => events += 1,
-                frustracean_core::trace::Record::Note(n) => {
-                    if n.level == frustracean_core::trace::NoteLevel::Error {
-                        error_notes.push(n.message.clone());
-                    }
-                }
-            }
-        }
+    if let Some((events, error_notes)) = read_trace(&trace_path) {
         if !error_notes.is_empty() && events == 0 {
             for msg in &error_notes {
                 o.error(msg);
@@ -627,6 +639,25 @@ pub fn run(
         plan_abs.display()
     ));
     exit::OK
+}
+
+/// The number of call events in a trace and the messages of its error notes.
+#[cfg(windows)]
+fn read_trace(path: &Path) -> Option<(usize, Vec<String>)> {
+    use frustracean_core::trace::{parse_lines, NoteLevel, Record};
+
+    let text = std::fs::read_to_string(path).ok()?;
+    let (records, _) = parse_lines(&text);
+    let mut events = 0usize;
+    let mut errors = Vec::new();
+    for rec in &records {
+        match rec {
+            Record::Event(_) => events += 1,
+            Record::Note(n) if n.level == NoteLevel::Error => errors.push(n.message.clone()),
+            Record::Note(_) => {}
+        }
+    }
+    Some((events, errors))
 }
 
 #[cfg(not(windows))]
